@@ -1,5 +1,5 @@
 <p align="center">
-  <img width="3686" height="1152" alt="banner_2" src="https://github.com/user-attachments/assets/a1c1de4b-a192-4160-9198-0a19d3bb6bd7" />
+  <img width="3686" height="1152" alt="petkit-bridge" src="https://github.com/user-attachments/assets/a1c1de4b-a192-4160-9198-0a19d3bb6bd7" />
 </p>
 
 <p align="center">
@@ -11,17 +11,17 @@
 
 # petkit-bridge
 
-**Bring your PetKit feeders, litter boxes and fountains into Apple HomeKit via Homebridge — no official plugin required.**
+**Bring your PetKit feeders, litter boxes and fountains into Apple HomeKit via Homebridge, without a dedicated PetKit plugin.**
 
 Local HTTP bridge for **PetKit** devices, designed for integration with Homebridge (generic HTTP plugins) and go2rtc (video via WHEP). It relies on the unofficial [pypetkitapi](https://github.com/Jezza34000/py-petkit-api) library to talk to the PetKit cloud and exposes a small token-protected local API.
 
 <p align="center">
   <a href="https://github.com/raulhartzen/homebridge-petkit-bridge">
-    <img width="460" height="144" alt="bridge_redirect" src="https://github.com/user-attachments/assets/e431882b-d4b6-4464-95a8-ef5f2fb61be6" alt="Works with homebridge-petkit-bridge" />
+    <img width="460" height="144" src="https://github.com/user-attachments/assets/e431882b-d4b6-4464-95a8-ef5f2fb61be6" alt="Works with homebridge-petkit-bridge" />
   </a>
 </p>
 
-> **Using Homebridge?** There is an official companion plugin: [homebridge-petkit-bridge](https://github.com/raulhartzen/homebridge-petkit-bridge) ([npm](https://www.npmjs.com/package/homebridge-petkit-bridge)). Install it from the Homebridge UI, point it at this bridge (URL + token) and your devices are auto-discovered as HomeKit accessories — no manual accessory configuration needed. This bridge itself is *not* a Homebridge plugin: it is the **companion service** the plugin (or any HTTP client) talks to. Prefer wiring things manually? Generic HTTP plugins (e.g. `homebridge-http-switch`) work too — ready-to-paste examples below.
+> **Using Homebridge?** Install the companion plugin [homebridge-petkit-bridge](https://github.com/raulhartzen/homebridge-petkit-bridge) ([npm](https://www.npmjs.com/package/homebridge-petkit-bridge)) from the Homebridge UI, point it at this bridge (URL and token) and devices are discovered automatically. This bridge is not itself a Homebridge plugin: it is the service the plugin, or any HTTP client, talks to. Manual setup with generic HTTP plugins (e.g. `homebridge-http-switch`) is described below.
 
 **Unofficial** project, not affiliated with PetKit. Use at your own risk.
 
@@ -29,7 +29,7 @@ Local HTTP bridge for **PetKit** devices, designed for integration with Homebrid
 
 Generic Homebridge plugins (HTTP switch/sensor) cannot talk to the PetKit cloud. This bridge acts as a translator: on one side it maintains the PetKit cloud session, on the other it exposes simple, stable HTTP endpoints on the local network.
 
-The bridge is designed to be **resilient to cloud session expiry**: the PetKit session expires periodically and, without countermeasures, the service stops responding until you restart the container. Here instead:
+The bridge is designed to be **resilient to cloud session expiry**: the PetKit session expires periodically and, without countermeasures, the service stops responding until you restart the container. The bridge handles this as follows:
 
 - the background refresh detects the expired session and logs back in on its own, rebuilding the client and HTTP connection from scratch (equivalent to an internal restart);
 - incoming HTTP requests that hit an expired session also trigger an on-the-fly re-login instead of failing;
@@ -75,19 +75,19 @@ docker compose up -d --build
 
 ## API
 
-All endpoints (except `/healthz`) require the token, passed as an `Authorization: Bearer <token>` header, an `X-Auth-Token` header, or the `?token=` query string (the latter exists for go2rtc WHEP sources, which cannot send custom headers — avoid it elsewhere, since query strings end up in logs).
+All endpoints except `/healthz` require the token, passed as an `X-Auth-Token` header or as the `?token=` query string. The query string exists for go2rtc WHEP sources, which cannot send custom headers: avoid it elsewhere, since query strings can end up in logs.
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/healthz` | Bridge status; with `?strict=1` responds 503 if the PetKit session is not valid |
+| GET | `/healthz` | Bridge status and version; with `?strict=1` responds 503 if the PetKit session is not valid |
 | GET | `/devices` | List of discovered devices |
-| GET | `/device/{id}` | Raw JSON dump of the device (useful to discover your model's fields) — **redact serial numbers, MAC addresses and Wi-Fi fields before sharing dumps publicly** (e.g. in GitHub issues) |
-| GET | `/device/{id}/state` | Compact state (mapped for feeder d4h, litter box t4, fountain ctw3; other models: use the raw dump) |
-| GET | `/device/{id}/hk-state` | State in the format expected by Homebridge HTTP plugins |
+| GET | `/device/{id}` | Raw JSON dump of the device (useful to discover your model's fields). **Redact serial numbers, MAC addresses and Wi-Fi fields before sharing dumps publicly** (e.g. in GitHub issues) |
+| GET | `/device/{id}/state` | Compact state for feeders, litter boxes and fountains (field names verified on d4h, t4 and ctw3). For other models, use the raw dump |
+| GET | `/device/{id}/hk-state` | Fountain state (ctw2, ctw3, w5) as flat 0/1 fields for Homebridge HTTP sensor plugins |
 | GET | `/device/{id}/events` | Normalized event feed (litter visits with pet name/weight, feeder eat/feed sessions); `?since=` and `?limit=` supported |
-| GET | `/device/{id}/maint-status` | Maintenance status |
-| POST | `/device/{id}/feed` | Manual food dispensing |
-| POST | `/feed-all` | Dispense on all feeders |
+| GET | `/device/{id}/maint-status` | Litter box maintenance state as plain text `1`/`0` |
+| POST | `/device/{id}/feed` | Manual food dispensing. Body `{"amount": N}`. Dual-hopper feeders (d4s, d4sh) take `{"amount1": N, "amount2": M}`, where 0 skips that hopper (a bare `amount` goes to hopper 1). Valid values depend on the model and are listed in the error response |
+| POST | `/feed-all` | Dispense on all single-hopper feeders (dual-hopper models are skipped) |
 | POST | `/device/{id}/clean` | Start litter box cleaning |
 | POST | `/device/{id}/litter` | Litter box commands |
 | POST | `/device/{id}/scoop` | Scooping cycle |
@@ -96,23 +96,23 @@ All endpoints (except `/healthz`) require the token, passed as an `Authorization
 
 ## Homebridge examples (manual setup)
 
-The recommended way to use this bridge with Homebridge is the [homebridge-petkit-bridge](https://github.com/raulhartzen/homebridge-petkit-bridge) plugin, which auto-discovers everything. The examples below are the **manual alternative** using generic HTTP plugins — useful for custom setups or unsupported device types.
+The recommended way to use this bridge with Homebridge is the [homebridge-petkit-bridge](https://github.com/raulhartzen/homebridge-petkit-bridge) plugin, which discovers devices automatically. The examples below are the **manual alternative** using generic HTTP plugins, for custom setups or unsupported device types.
 
-The examples below assume the bridge runs at `http://192.168.1.10:8787` and were written for these devices: a Yumshare Solo feeder (type `d4h`), a Puramax 2 litter box (type `t4`) and an Eversweet Max fountain (type `ctw3`). First call `GET /devices` (with your token) to find your device IDs, then replace `DEVICE_ID` and `YOUR_TOKEN` in the snippets.
+The examples below assume the bridge runs at `http://192.168.1.10:8787` and use these models as examples: a Yumshare Solo feeder (type `d4h`), a Puramax 2 litter box (type `t4`) and an Eversweet Max fountain (type `ctw3`). First call `GET /devices` (with your token) to find your device IDs, then replace `DEVICE_ID` and `YOUR_TOKEN` in the snippets.
 
-The command examples use the popular [homebridge-http-switch](https://github.com/Supereg/homebridge-http-switch) plugin. Note: plugin config schemas evolve — if a snippet is rejected, check it against the plugin's own README for your installed version.
+The command examples use the popular [homebridge-http-switch](https://github.com/Supereg/homebridge-http-switch) plugin. Plugin config schemas change over time: if a snippet is rejected, check it against the plugin's own README for your installed version.
 
-**Feed button (Yumshare Solo / d4h)** — a stateless switch that dispenses one portion when tapped:
+**Feed button (Yumshare Solo / d4h):** a stateless switch that dispenses the smallest amount the d4h accepts (10) when tapped:
 
 ```json
 {
   "accessory": "HTTP-SWITCH",
-  "name": "Feed Cats",
+  "name": "Feed Pets",
   "switchType": "stateless",
   "onUrl": {
     "url": "http://192.168.1.10:8787/device/DEVICE_ID/feed",
     "method": "POST",
-    "body": "{\"amount\": 1}",
+    "body": "{\"amount\": 10}",
     "headers": {
       "X-Auth-Token": "YOUR_TOKEN",
       "Content-Type": "application/json"
@@ -121,7 +121,7 @@ The command examples use the popular [homebridge-http-switch](https://github.com
 }
 ```
 
-**Litter cleaning button (Puramax 2 / t4)** — starts a cleaning cycle:
+**Litter cleaning button (Puramax 2 / t4):** starts a cleaning cycle.
 
 ```json
 {
@@ -140,9 +140,9 @@ The command examples use the popular [homebridge-http-switch](https://github.com
 }
 ```
 
-A single timed scoop cycle (START, wait, END handled by the bridge) is also available via `POST /device/DEVICE_ID/scoop` with an optional body `{"wait": 50}` — same switch pattern as above.
+A single timed scoop cycle (START, wait, END handled by the bridge) is also available via `POST /device/DEVICE_ID/scoop` with an optional body `{"wait": 50}`, using the same switch pattern as above.
 
-**Maintenance mode switch (Puramax 2 / t4)** — a stateful switch that enters/exits maintenance and reflects the real state via `maint-status` (which returns plain-text `1`/`0`):
+**Maintenance mode switch (Puramax 2 / t4):** a stateful switch that enters/exits maintenance and reflects the real state via `maint-status` (which returns plain-text `1`/`0`):
 
 ```json
 {
@@ -175,9 +175,9 @@ A single timed scoop cycle (START, wait, END handled by the bridge) is also avai
 }
 ```
 
-The exact action/mode combination to exit maintenance can vary by firmware; the `/litter` endpoint accepts any `DeviceAction` + `LBCommand` pair precisely so you can test combinations in the field (e.g. with `curl`) before wiring them into HomeKit.
+The exact action/mode combination to exit maintenance can vary by firmware; the `/litter` endpoint accepts any `DeviceAction` + `LBCommand` pair, so combinations can be tested with `curl` before wiring them into HomeKit.
 
-**Fountain sensors (Eversweet Max / ctw3)** — `GET /device/DEVICE_ID/hk-state` returns a flat JSON designed for HTTP sensor plugins:
+**Fountain sensors (Eversweet Max / ctw3):** `GET /device/DEVICE_ID/hk-state` returns a flat JSON designed for HTTP sensor plugins:
 
 ```json
 {
@@ -189,9 +189,9 @@ The exact action/mode combination to exit maintenance can vary by firmware; the 
 }
 ```
 
-Map these fields with any Homebridge plugin that can poll a JSON endpoint (e.g. a leak sensor on `LeakDetected`, a battery service on `BatteryLevel`/`LowBattery`). Fountain commands go through `POST /device/DEVICE_ID/fountain` with a body like `{"action": "MODE_SMART"}` — but read the warning in the code first: fountain control goes through PetKit's BLE relay and may misbehave on some models.
+Map these fields with any Homebridge plugin that can poll a JSON endpoint (e.g. a leak sensor on `LeakDetected`, a battery service on `BatteryLevel`/`LowBattery`). Fountain commands go through `POST /device/DEVICE_ID/fountain` with a body like `{"action": "MODE_SMART"}`. Note: fountain commands go through PetKit's BLE relay and may misbehave on some models.
 
-**Camera (Yumshare Solo) via go2rtc** — the WHEP endpoints accept the token as a query string because go2rtc sources cannot send custom headers. In `go2rtc.yaml`:
+**Camera (Yumshare Solo) via go2rtc:** the WHEP endpoints accept the token as a query string because go2rtc sources cannot send custom headers. In `go2rtc.yaml`:
 
 ```yaml
 streams:
@@ -199,9 +199,9 @@ streams:
     - webrtc:http://192.168.1.10:8787/device/DEVICE_ID/whep?token=YOUR_TOKEN#format=whep
 ```
 
-The streaming module (`agora/`) is included in this repository — adapted from the MIT-licensed [homeassistant_petkit](https://github.com/Jezza34000/homeassistant_petkit) integration — and its dependencies are in `requirements.txt`, so camera streaming works out of the box. All streaming tokens are obtained at runtime from the PetKit cloud through your own session; no static credentials are involved.
+The streaming module (`agora/`), adapted from the MIT-licensed [homeassistant_petkit](https://github.com/Jezza34000/homeassistant_petkit) integration, is included in this repository and its dependencies are in `requirements.txt`, so camera streaming works out of the box. All streaming tokens are obtained at runtime from the PetKit cloud through your own session. No static credentials are involved, apart from the public Agora App ID used by the PetKit app.
 
-### Cameras in Apple Home (field-tested recipe)
+### Cameras in Apple Home
 
 go2rtc automatically re-serves every stream over RTSP (port `8554` by default), and the verified [homebridge-camera-ffmpeg](https://github.com/homebridge-plugins/homebridge-camera-ffmpeg) plugin can expose that RTSP stream as a HomeKit camera. The full chain:
 
@@ -245,11 +245,12 @@ If the first live view stays black, retry after a few seconds: the initial reque
 ## Notes
 
 - Device type names (d4h, t4, ctw3, ...) and state fields come from observing real dumps, not from official documentation: different models may require small adjustments in `device_state`.
-- If the `pypetkitapi` library changes its exception structure, expired-session detection keeps working via the error-message fallback (already included).
+- If the `pypetkitapi` library changes its exception structure, expired-session detection keeps working via the error-message fallback.
+- If the go2rtc log shows `failed to unmarshal SDP: sdp: syntax error at pos N`, the bridge refused the camera request and go2rtc (which does not check the HTTP status of WHEP replies) tried to parse the error message as SDP. The actual reason is in the bridge log at the same moment, on a line starting with `camera stream for ... not started`.
 
 ## Credits
 
 See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for full license texts.
 
-- [pypetkitapi](https://github.com/Jezza34000/py-petkit-api) by Jezza34000 — the PetKit cloud client this bridge is built on.
+- [pypetkitapi](https://github.com/Jezza34000/py-petkit-api) by Jezza34000, the PetKit cloud client this bridge is built on.
 - The `agora/` streaming module is adapted from [homeassistant_petkit](https://github.com/Jezza34000/homeassistant_petkit) by Jezza34000 (MIT), with Agora reverse engineering originally by [@mikey0000](https://github.com/mikey0000).

@@ -60,7 +60,7 @@ class AgoraRTMSignaling:
 
     async def start_live(self, live_feed: LiveFeed) -> bool:
         """Start signaling and begin live heartbeat loop."""
-        LOGGER.debug("AgoraRTMSignaling => start_live")
+        LOGGER.debug("Agora RTM: starting live signaling")
         credentials = self._extract_rtm_credentials(live_feed)
         if credentials is None:
             LOGGER.debug("Live feed missing RTM fields; skipping RTM signaling")
@@ -176,9 +176,7 @@ class AgoraRTMSignaling:
                 sent,
             )
             if sent:
-                LOGGER.debug(
-                    "AgoraRTMSignaling => _send_start_live_with_retry is sended"
-                )
+                LOGGER.debug("start_live sent")
                 return True
 
             if attempt < START_LIVE_RETRIES - 1:
@@ -268,7 +266,7 @@ class AgoraRTMSignaling:
                     data = {}
 
             if response.status == 404:
-                LOGGER.debug("Send command NOK err 404")
+                LOGGER.debug("Signaling endpoint returned 404 for %s", command)
                 continue
 
             if response.status != 200:
@@ -301,7 +299,7 @@ class AgoraRTMSignaling:
                 response_text,
             )
             if result == "success" and code in accepted_codes:
-                LOGGER.debug("Send command success !")
+                LOGGER.debug("Signaling command %s succeeded", command)
                 self._preferred_domain = domain
                 self._preferred_path = path_template
                 return True

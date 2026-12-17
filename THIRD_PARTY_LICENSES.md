@@ -3,14 +3,14 @@
 ## pypetkitapi
 PetKit cloud client library, used as a dependency (`requirements.txt`).
 - Repository: https://github.com/Jezza34000/py-petkit-api
-- License: MIT — Copyright (c) Jezza34000
+- License: MIT, Copyright (c) 2024 - 2025 Jezza34000
 
 ## homeassistant_petkit (adapted code)
 The `agora/` streaming module is adapted from the `homeassistant_petkit`
 integration (WHEP/Agora camera streaming), with Agora reverse engineering
 originally by @mikey0000.
 - Repository: https://github.com/Jezza34000/homeassistant_petkit
-- License: MIT — Copyright (c) 2024 – 2026 @Jezza34000
+- License: MIT, Copyright (c) 2024 - 2026 @Jezza34000
 
 Full MIT license text (applies to the adapted portions):
 

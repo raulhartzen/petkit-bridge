@@ -5,16 +5,12 @@ Exposes a small local HTTP API that Homebridge (via generic HTTP plugins)
 can query. The fragile logic of talking to the Petkit servers is delegated
 to the maintained pypetkitapi library (Jezza34000).
 
-Exposed endpoints:
-  GET  /devices            -> compact list of devices (id, name, type)
-  GET  /device/<id>        -> raw JSON dump of a device (to discover actual fields)
-  GET  /device/<id>/state  -> compact state, best-effort, mapped for HomeKit
-  POST /device/<id>/feed   -> dispense food. JSON body: {"amount": N} or {"amount1": N}/{"amount2": N}
-  POST /device/<id>/clean  -> start litter box cleaning cycle
-  GET  /healthz            -> ok
+The endpoint list is in README.md.
 
-Authentication: the API is protected by a static token (X-Auth-Token header)
-configurable via the BRIDGE_TOKEN env var. Serve on the local network ONLY.
+Authentication: every endpoint except /healthz requires the static token set
+in the BRIDGE_TOKEN env var, sent in the X-Auth-Token header or, for go2rtc
+WHEP sources that cannot send custom headers, in the ?token= query string.
+Serve on the local network only.
 """
 
 import asyncio
@@ -37,6 +33,7 @@ from pypetkitapi.command import (
     LBCommand,
 )
 from pypetkitapi.const import (
+    DEVICES_FEEDER,
     DUAL_HOPPER_DEVICES,
     MANUAL_FEED_VALID_VALUES,
     MANUAL_FEED_DEFAULT_VALID_VALUES,
@@ -88,6 +85,10 @@ BRIDGE_PORT = int(os.environ.get("BRIDGE_PORT", "8787"))
 # How often (seconds) to refresh data from the Petkit cloud.
 REFRESH_INTERVAL = int(os.environ.get("PETKIT_REFRESH_INTERVAL", "60"))
 
+
+# Bridge version, reported by /healthz so clients (e.g. the Homebridge
+# plugin) can check they are talking to a new enough bridge.
+BRIDGE_VERSION = "1.6.0"
 
 _TOKEN_QS_RE = re.compile(r"(token=)[^&\s]+")
 
@@ -149,7 +150,7 @@ class PetkitBridge:
         self._lock = asyncio.Lock()
         self.whep: "WhepUpstreamManager | None" = None
         # True when the last contact with the Petkit cloud succeeded.
-        # Used by /healthz to reflect the REAL state, not just "process alive".
+        # Used by /healthz to report the session state, not just "process alive".
         self.session_ok: bool = False
         # Timestamp (monotonic) of the last successful refresh, or None.
         self._last_ok: float | None = None
@@ -159,9 +160,8 @@ class PetkitBridge:
         Used both at first startup and to re-login after a disconnection.
         Recreating the client replicates the same sequence as the first
         startup, without depending on the library's internal login methods
-        which might change. NB: PetKitClient methods NOT verified against
-        the documentation: if the library offers an explicit re-login,
-        consider using it instead of rebuilding."""
+        which might change.
+        TODO: use an explicit re-login if pypetkitapi adds one."""
         self._client = PetKitClient(
             username=PETKIT_USERNAME,
             password=PETKIT_PASSWORD,
@@ -180,17 +180,12 @@ class PetkitBridge:
         self._ensure_whep()
 
     def _ensure_whep(self, reattach: bool = False):
-        """Build the WHEP upstream manager if absent, else optionally
-        re-point an existing one at the current client.
+        """Build the WHEP manager if missing, or point the existing one at the
+        current client (reattach=True).
 
-        This used to happen only in start(), immediately after the first
-        refresh(). When that refresh raised -- most often because DNS was not
-        up yet at boot, e.g. after a power cut -- the manager was never built,
-        and nothing rebuilt it afterwards. The data session would self-heal
-        via refresh()/relogin() while every camera kept returning 503
-        "WHEP not available (agora modules not loaded)" until someone
-        restarted the process by hand. Building it lazily on each successful
-        fetch lets camera streaming recover on its own."""
+        Called after every successful fetch, not only from start(), so camera
+        streaming becomes available once the session recovers from a failed
+        first login (e.g. DNS not ready at boot)."""
         if not _WHEP_AVAILABLE:
             return
         try:
@@ -203,7 +198,7 @@ class PetkitBridge:
             LOG.warning("could not initialize/re-attach the WHEP client")
 
     async def _do_relogin_locked(self):
-        """Performs the ACTUAL re-login assuming self._lock is ALREADY held.
+        """Performs the re-login. The caller must already hold self._lock.
         Closes the old ClientSession, creates a new one, rebuilds the client
         and re-fetches. Does not re-acquire the lock (the caller does)."""
         old_session = self._session
@@ -218,7 +213,7 @@ class PetkitBridge:
         del old_client  # no documented shutdown method on the client
         self._session = aiohttp.ClientSession()
         self._build_client()
-        # Fetch WITHOUT allowing another nested relogin (avoids recursion).
+        # Fetch without allowing another nested relogin (avoids recursion).
         await self._client.get_devices_data()
         import time as _time
         self.session_ok = True
@@ -242,7 +237,7 @@ class PetkitBridge:
     async def refresh(self, _allow_relogin: bool = True):
         """Refreshes device data from the Petkit cloud.
         Updates session_ok based on the outcome. If it hits an expired
-        session, it attempts the automatic re-login ONCE and repeats the
+        session, it attempts the automatic re-login once and repeats the
         fetch, so HTTP requests (not just the background task) also
         self-heal. _allow_relogin=False prevents infinite recursion."""
         async with self._lock:
@@ -292,7 +287,7 @@ class PetkitBridge:
 bridge = PetkitBridge()
 
 
-# --------------------------- Handlers HTTP ---------------------------
+# --------------------------- HTTP handlers ---------------------------
 
 @require_token
 async def list_devices(request: web.Request):
@@ -311,9 +306,14 @@ async def list_devices(request: web.Request):
                 "id": str(key),
                 "name": getattr(val, "name", None),
                 "type": type(val).__name__,
+                # PetKit model code (e.g. "d4h", "d4sh", "t4").
+                "model": _model or None,
                 # True for camera-equipped models (pypetkitapi's list):
                 # tells clients a WHEP stream is available for this device.
                 "camera": _model in {str(t).lower() for t in _CAMERA_TYPES},
+                # True for feeders with two hoppers: /feed expects
+                # amount1/amount2 instead of amount.
+                "dual_hopper": _model in {str(t).lower() for t in DUAL_HOPPER_DEVICES},
             }
         )
     return web.json_response(out)
@@ -462,6 +462,23 @@ async def hk_state(request: web.Request):
     return web.json_response(payload)
 
 
+def _parse_amount(value) -> int:
+    """Whole-number feed amount from a JSON value.
+    Accepts integers, integral floats (5.0) and numeric strings ("5");
+    raises ValueError for booleans, fractions, NaN/infinity and anything else."""
+    if isinstance(value, bool):
+        raise ValueError("boolean is not an amount")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not value.is_integer():  # also False for NaN and infinity
+            raise ValueError("amount must be a whole number")
+        return int(value)
+    if isinstance(value, str):
+        return int(value.strip())
+    raise ValueError("amount must be a number")
+
+
 @require_token
 async def feed(request: web.Request):
     device_id = request.match_info["device_id"]
@@ -476,28 +493,47 @@ async def feed(request: web.Request):
         body = await request.json()
     except Exception:  # noqa: BLE001
         body = {}
+    if not isinstance(body, dict):
+        return web.json_response(
+            {"error": "request body must be a JSON object"}, status=400
+        )
 
     is_dual = dtype in DUAL_HOPPER_DEVICES
     valid = MANUAL_FEED_VALID_VALUES.get(dtype, MANUAL_FEED_DEFAULT_VALID_VALUES)
 
     # Payload construction. Dual hopper: amount1/amount2. Single: amount.
     payload = {}
-    if is_dual:
-        if "amount1" in body:
-            payload["amount1"] = int(body["amount1"])
-        if "amount2" in body:
-            payload["amount2"] = int(body["amount2"])
-        if not payload:
-            return web.json_response(
-                {"error": "dual hopper feeder: amount1 and/or amount2 required",
-                 "valid_values": valid},
-                status=400,
-            )
-        cmd = FeederCommand.MANUAL_FEED_DUAL
-    else:
-        amount = int(body.get("amount", valid[0]))
-        payload["amount"] = amount
-        cmd = FeederCommand.MANUAL_FEED
+    try:
+        if is_dual:
+            # One amount per hopper; 0 or a missing key means "nothing from
+            # this hopper". A bare "amount" (sent by clients that don't know
+            # about the two hoppers) is taken as hopper 1.
+            requested = {
+                key: _parse_amount(body[key])
+                for key in ("amount1", "amount2")
+                if key in body
+            }
+            if not requested and "amount" in body:
+                requested["amount1"] = _parse_amount(body["amount"])
+            payload = {key: value for key, value in requested.items() if value != 0}
+            if not payload:
+                return web.json_response(
+                    {"error": "dual hopper feeder: amount1 and/or amount2 "
+                              "required (at least one greater than 0)",
+                     "valid_values": valid},
+                    status=400,
+                )
+        else:
+            payload["amount"] = _parse_amount(body.get("amount", valid[0]))
+    except (TypeError, ValueError):
+        return web.json_response(
+            {"error": "feed amounts must be integers", "valid_values": valid},
+            status=400,
+        )
+    # MANUAL_FEED covers both shapes: pypetkitapi checks amount vs
+    # amount1/amount2 against the model. (FeederCommand.MANUAL_FEED_DUAL
+    # has no action behind it in pypetkitapi and is always rejected.)
+    cmd = FeederCommand.MANUAL_FEED
 
     # Validation against the values allowed by the model.
     for k, v in payload.items():
@@ -535,7 +571,7 @@ async def maint_status(request: web.Request):
 
 @require_token
 async def scoop(request: web.Request):
-    """Runs ONE full scooping cycle: START+CLEANING, wait, END+CLEANING.
+    """Runs one full scooping cycle: START+CLEANING, wait, END+CLEANING.
     Optional JSON body: {"wait": 50} seconds to wait before the END
     (default 50, estimated cycle duration on the Puramax 2).
     The response returns immediately; START fires and END is sent after
@@ -591,8 +627,8 @@ async def litter(request: web.Request):
     JSON body: {"action": "START", "mode": "CLEANING"}
       action: START | STOP | END | CONTINUE   (DeviceAction member)
       mode:   CLEANING | MAINTENANCE | ODOR_REMOVAL | ...  (LBCommand member)
-    Useful to discover in the field which combination stops the cycle or
-    exits maintenance, before wiring it into HomeKit switches."""
+    Accepts any action/mode pair, so firmware-specific combinations can be
+    tested before mapping them to switches."""
     device_id = request.match_info["device_id"]
     dev = bridge._find(device_id)
     if dev is None:
@@ -673,8 +709,9 @@ async def fountain(request: web.Request):
     """Controls the fountain. JSON body: {"action": "MODE_SMART"} where the
     value is one of the FountainAction members (e.g. MODE_SMART, MODE_NORMAL,
     POWER_ON, POWER_OFF, PAUSE, LIGHT_ON, LIGHT_OFF, DO_NOT_DISTURB...).
-    WARNING: fountain control goes through the BLE relay and on the Pura MAX
-    it can cause firmware-level lockups. Verify in the field."""
+    Warning: fountain control goes through the BLE relay. When the relay is
+    a Pura MAX litter box, commands have been reported to lock up its
+    firmware."""
     device_id = request.match_info["device_id"]
     dev = bridge._find(device_id)
     if dev is None:
@@ -702,9 +739,14 @@ async def fountain(request: web.Request):
     return web.json_response({"ok": True, "action": action_name})
 
 
+# Feeder models that take a single "amount" (pypetkitapi's feeder list
+# minus the dual-hopper models).
+_SINGLE_HOPPER_FEEDERS = frozenset(DEVICES_FEEDER) - frozenset(DUAL_HOPPER_DEVICES)
+
+
 @require_token
 async def feed_all(request: web.Request):
-    """Dispenses food on ALL feeders of the account at once.
+    """Dispenses food on all single-hopper feeders of the account at once.
     Optional JSON body: {"amount": N}. Default: minimum valid value per model.
     Dispensing starts shortly one after the other (separate requests to the
     Petkit servers), not down to the millisecond."""
@@ -719,7 +761,7 @@ async def feed_all(request: web.Request):
         raw = _to_dict(dev)
         dtype = (raw.get("device_nfo") or {}).get("device_type", "")
         # Single-hopper feeders only (e.g. d4h). Dual hoppers are skipped here.
-        if dtype not in ("d4", "d4h", "feedermini", "d3"):
+        if dtype not in _SINGLE_HOPPER_FEEDERS:
             continue
         valid = MANUAL_FEED_VALID_VALUES.get(dtype, MANUAL_FEED_DEFAULT_VALID_VALUES)
         amount = int(requested) if requested is not None else valid[0]
@@ -746,36 +788,61 @@ async def feed_all(request: web.Request):
             )
 
     all_ok = bool(results) and all(r["ok"] for r in results)
-    status = 200 if all_ok else 207  # 207 = mixed outcome
+    status = 200 if all_ok else 207  # 207 if any feeder failed or none was found
     return web.json_response({"all_ok": all_ok, "results": results}, status=status)
+
+
+def _whep_refused(device_label: str, status: int, reason: str) -> web.Response:
+    """Refuse a WHEP request and say why in the bridge log.
+
+    go2rtc (as of 1.9.14) does not look at the HTTP status of a WHEP reply:
+    it feeds whatever body it gets to its SDP parser. Every refusal therefore
+    shows up in the go2rtc log only as
+    'failed to unmarshal SDP: sdp: syntax error at pos N'. This line, logged
+    at the same moment, is where the real reason can be read."""
+    LOG.warning(
+        "camera stream for %s not started: %s "
+        "(go2rtc will log this as 'failed to unmarshal SDP')",
+        device_label, reason,
+    )
+    return web.Response(status=status, text=reason)
 
 
 @require_token
 async def whep_offer(request: web.Request):
     """WHEP endpoint: go2rtc sends an SDP offer (body, content-type
     application/sdp) and receives the SDP answer. device_id in the URL."""
-    if bridge.whep is None:
-        return web.Response(
-            status=503,
-            text="WHEP not available (agora modules not loaded)",
-        )
     device_id = request.match_info["device_id"]
+    if bridge.whep is None:
+        return _whep_refused(
+            device_id, 503,
+            "camera support not available (agora modules not loaded, or the "
+            "bridge has not reached the PetKit cloud yet)",
+        )
     dev = bridge._find(device_id)
     if dev is None:
-        return web.Response(status=404, text="device not found")
+        return _whep_refused(device_id, 404, "no such device on this bridge")
+    label = f'"{getattr(dev, "name", None) or device_id}" ({device_id})'
     offer_sdp = await request.text()
     if not offer_sdp.strip():
-        return web.Response(status=400, text="empty SDP offer")
+        return _whep_refused(label, 400, "empty SDP offer")
     LOG.info("WHEP offer received (%d bytes), first 60: %r",
              len(offer_sdp), offer_sdp[:60])
     try:
         key = _real_key(device_id)
         answer = await bridge.whep.create_session(int(key), offer_sdp)
     except Exception as exc:  # noqa: BLE001
-        LOG.exception("whep create_session failed")
-        return web.Response(status=502, text=f"negotiation error: {exc}")
+        # Full traceback only at DEBUG: at INFO a failed negotiation (device
+        # offline, Agora timeout) is an expected event, not a crash.
+        LOG.debug("whep create_session failed for %s", label, exc_info=True)
+        return _whep_refused(
+            label, 502,
+            f"negotiation with the PetKit cloud failed: {exc or type(exc).__name__}",
+        )
+    if not answer or not answer.strip():
+        return _whep_refused(label, 502, "negotiation returned no SDP answer")
     LOG.info("WHEP answer generated (%d bytes), first 60: %r",
-             len(answer or ""), (answer or "")[:60])
+             len(answer), answer[:60])
     return web.Response(
         status=201,
         text=answer,
@@ -892,9 +959,9 @@ async def device_events(request: web.Request):
 
 async def healthz(request: web.Request):
     """Health check. By default always responds 200 (process alive).
-    With ?strict=1 it responds 503 when the Petkit session is NOT valid:
+    With ?strict=1 it responds 503 when the Petkit session is not valid:
     use it in the Docker healthcheck to trigger the automatic restart even
-    when the process is alive but "deaf" towards the cloud."""
+    when the process is alive but unable to reach the PetKit cloud."""
     import time as _time
     last_ok_age = None
     if bridge._last_ok is not None:
@@ -904,6 +971,7 @@ async def healthz(request: web.Request):
         "status": "ok" if bridge.session_ok else "degraded",
         "session_ok": bridge.session_ok,
         "last_ok_age_seconds": last_ok_age,
+        "version": BRIDGE_VERSION,
     }
     strict = request.query.get("strict", "") in ("1", "true", "yes")
     http_status = 503 if (strict and not bridge.session_ok) else 200
@@ -971,13 +1039,13 @@ async def _background_refresh(app):
     max_backoff = int(os.environ.get("PETKIT_MAX_BACKOFF", "300"))
     consecutive_failures = 0
     # True when the last error was an expired session: on the next cycle
-    # we force the re-login with a short wait.
+    # we force the re-login, without backoff.
     session_expired = False
     try:
         while True:
             # Backoff: when failing, wait longer (up to max_backoff).
-            # But on an expired session do NOT wait long: re-login is fast
-            # and we want to restore service quickly.
+            # On an expired session use the normal interval instead: re-login
+            # is fast and service should come back quickly.
             if session_expired:
                 delay = REFRESH_INTERVAL
             elif consecutive_failures == 0:
@@ -987,8 +1055,9 @@ async def _background_refresh(app):
             await asyncio.sleep(delay)
 
             try:
-                # Expired session: IMMEDIATE re-login, don't wait for cycles.
-                # Or: too many generic failures in a row -> re-login anyway.
+                # Expired session: re-login on this cycle instead of waiting
+                # for RELOGIN_AFTER failures. Too many generic failures in a
+                # row also trigger a re-login.
                 if session_expired or consecutive_failures >= relogin_after:
                     reason = "session expired" if session_expired else \
                         f"{consecutive_failures} consecutive refresh failures"
@@ -1003,7 +1072,7 @@ async def _background_refresh(app):
             except Exception as exc:  # noqa: BLE001
                 consecutive_failures += 1
                 # If it's a session expiry, next cycle we go straight
-                # to the re-login (with a short backoff, see above).
+                # to the re-login (without backoff, see above).
                 session_expired = _is_session_expired(exc)
                 LOG.exception(
                     "background refresh failed (consecutive attempts: %d, "
@@ -1025,16 +1094,16 @@ async def on_startup(app):
             "BRIDGE_TOKEN must be set (generate one: openssl rand -hex 32). "
             "Refusing to start with an unauthenticated API."
         )
-    # By default a failed initial login does NOT kill the container:
+    # By default a failed initial login does not stop the container:
     # the app starts anyway and the background task keeps retrying.
-    # Set PETKIT_FATAL_ON_START_FAIL=1 for the old behavior (crash).
+    # Set PETKIT_FATAL_ON_START_FAIL=1 to exit instead.
     fatal = os.environ.get("PETKIT_FATAL_ON_START_FAIL", "0") == "1"
     try:
         await bridge.start()
     except Exception as exc:  # noqa: BLE001
         LOG.error(
             "Initial Petkit login/fetch failed (%s): %s. "
-            "Check credentials (DEDICATED account), PETKIT_REGION and "
+            "Check credentials (dedicated account), PETKIT_REGION and "
             "that the account is not logged in elsewhere.",
             type(exc).__name__,
             exc,
@@ -1047,7 +1116,7 @@ async def on_startup(app):
         if bridge._session is None:
             bridge._session = aiohttp.ClientSession()
         LOG.warning(
-            "Bridge started in DEGRADED state: endpoints will respond "
+            "Bridge started in degraded state: endpoints will respond "
             "once the Petkit session is re-established."
         )
     app["refresh_task"] = asyncio.create_task(_background_refresh(app))

@@ -1,12 +1,16 @@
-"""Sessione WHEP standalone: ponte tra go2rtc (ingest WebRTC) e il cloud Agora
-di Petkit. Riadattato da whep_proxy.py + camera.py di homeassistant_petkit
-(Jezza34000, MIT), rimuovendo ogni dipendenza da Home Assistant.
+# Adapted from Jezza34000/homeassistant_petkit (MIT License):
+# https://github.com/Jezza34000/homeassistant_petkit
+# Agora reverse engineering originally by @mikey0000. See README credits.
+"""Standalone WHEP session bridging go2rtc (WebRTC ingest) and PetKit's Agora
+cloud. Adapted from whep_proxy.py and camera.py of homeassistant_petkit
+(Jezza34000, MIT), with all Home Assistant dependencies removed.
 
-Flusso:
-  go2rtc invia un offer SDP via HTTP (WHEP) all'endpoint del bridge.
-  Questo modulo prende i token live (get_live_feed), interroga gli edge Agora
-  (choose_server), negozia via WebSocket e ritorna l'answer SDP a go2rtc.
-  Il video poi fluisce direttamente Agora -> go2rtc via WebRTC/RTP.
+Flow:
+  go2rtc sends an SDP offer over HTTP (WHEP) to the bridge endpoint.
+  This module fetches the live tokens (get_live_feed), queries the Agora edge
+  servers (choose_server), negotiates over WebSocket and returns the SDP
+  answer to go2rtc. Video then flows directly from Agora to go2rtc over
+  WebRTC/RTP.
 """
 
 from __future__ import annotations
@@ -34,7 +38,9 @@ class UpstreamSession:
 
 
 def _filter_candidates(candidates, agora_response: AgoraResponse):
-    """Preferisce relay/srflx, scarta host. (da camera.py)"""
+    """Keep srflx/prflx candidates and relay candidates on Agora TURN
+    addresses, drop host candidates. Fall back to the unfiltered list if
+    nothing is left. (From camera.py.)"""
     valid_ips = {addr.ip for addr in (agora_response.get_turn_addresses() or [])}
 
     def is_valid(cand: str) -> bool:
@@ -49,7 +55,7 @@ def _filter_candidates(candidates, agora_response: AgoraResponse):
 
 
 def _parse_trickle_candidates(sdp_fragment: str):
-    """Estrae ICE candidates trickled da un frammento SDP WHEP. (da whep_proxy.py)"""
+    """Extract trickled ICE candidates from a WHEP SDP fragment. (From whep_proxy.py.)"""
     try:
         parsed = sdp_parse(sdp_fragment)
     except Exception:  # noqa: BLE001
@@ -80,10 +86,10 @@ def _parse_trickle_candidates(sdp_fragment: str):
 
 
 class WhepUpstreamManager:
-    """Gestisce una sessione Agora per dispositivo per l'ingest go2rtc."""
+    """Manage one Agora session per device for go2rtc ingest."""
 
     def __init__(self, client):
-        # client = istanza PetKitClient di pypetkitapi (gia' loggata)
+        # client: pypetkitapi PetKitClient instance (already logged in)
         self._client = client
         self._lock = asyncio.Lock()
         self._sessions: dict[str, UpstreamSession] = {}
@@ -95,13 +101,13 @@ class WhepUpstreamManager:
         return lf
 
     async def create_session(self, device_id: int, offer_sdp: str) -> str | None:
-        """Negozia con Agora e ritorna l'answer SDP per go2rtc."""
+        """Negotiate with Agora and return the SDP answer for go2rtc."""
         dev = str(device_id)
         await self.close_session(device_id)
 
         live_feed = await self._live_feed(device_id)
         if live_feed is None:
-            raise RuntimeError("Live feed non disponibile o token mancanti")
+            raise RuntimeError("no live feed from PetKit (camera offline or tokens missing)")
 
         async with AgoraAPIClient() as agora_client:
             agora_response = await agora_client.choose_server(
@@ -115,7 +121,7 @@ class WhepUpstreamManager:
                 ],
             )
         if agora_response is None:
-            raise RuntimeError("Edge server Agora non recuperati")
+            raise RuntimeError("could not retrieve Agora edge servers")
 
         rtm = AgoraRTMSignaling(AGORA_APP_ID)
 
@@ -149,7 +155,7 @@ class WhepUpstreamManager:
 
         rtm_started = await rtm.start_live(live_feed)
         if not rtm_started:
-            LOGGER.warning("RTM start_live non attivo per %s", dev)
+            LOGGER.warning("RTM start_live not acknowledged for %s", dev)
 
         session_id = secrets.token_hex(16)
         try:
@@ -174,7 +180,7 @@ class WhepUpstreamManager:
                 rtm.stop_live(send_stop=True),
                 return_exceptions=True,
             )
-            raise RuntimeError("Negoziazione Agora senza answer SDP")
+            raise RuntimeError("Agora negotiation returned no SDP answer")
 
         session = UpstreamSession(
             session_id=session_id, device_id=dev, handler=handler, rtm=rtm
